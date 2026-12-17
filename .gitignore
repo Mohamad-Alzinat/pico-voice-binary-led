@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+# large corpus files for mine_tatoeba.py (download from OPUS)
+llm/data/Tatoeba.*
+llm/data/tatoeba_numbers.tsv
+# personal voice recordings from the Pico
+templates.bin
