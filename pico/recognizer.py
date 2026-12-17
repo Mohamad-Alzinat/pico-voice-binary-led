@@ -1,5 +1,7 @@
-# Offline spoken-number recogniser for the Raspberry Pi Pico 2 W (MicroPython).
-# Method: voice detection -> MFCC features -> small model trained on your recordings.
+# Offline spoken-word recogniser for the Raspberry Pi Pico 2 W (MicroPython).
+# Method: voice detection -> MFCC features -> compared with your recordings by
+# dynamic time warping (DTW), which allows a word to be said faster or slower.
+# It recognises single Turkish number words; numlm.py (the language model) joins them.
 # Copy this file to the Pico together with main.py.
 import gc
 import math
@@ -21,17 +23,17 @@ NFFT = 256
 HOP = 128
 NMEL = 16
 NCEP = 12
-PARTS = 10             # every word is squeezed or stretched to this many time steps
-LENGTHS = 8            # how many times the word length is repeated in its vector
-WIDTH = 2              # how quickly similarity falls off between two words
-RIDGE = 0.1            # keeps the model from trusting single recordings too much
-SURE = 15              # the best number must beat the second by this much (0-100)
-NEAR = 0.1             # a sound this unlike every recording is ignored
-SIZE = PARTS * NCEP + LENGTHS
-WORD = 16              # the extra word that flashes the LEDs (0-15 are numbers)
-CLASSES = 17
-MAX_REC = 260          # most recordings the Pico has memory for
-WORD_SURE = 3          # the word has fewer recordings, so it needs less sureness
+NEAR = 0.9             # a sound much further from every recording than usual is ignored
+# the 20 words the microphone learns; class number = position in this list
+WORDS = ('sıfır', 'bir', 'iki', 'üç', 'dört', 'beş', 'altı', 'yedi', 'sekiz', 'dokuz',
+         'on', 'yirmi', 'otuz', 'kırk', 'elli', 'altmış', 'yetmiş', 'seksen', 'doksan', 'yüz')
+FLASH = 20             # your own extra word: all LEDs flash
+CLASSES = 21
+MAX_REC = 300          # most recordings
+DATA_BYTES = 80000     # memory for the recordings (about 270 bytes each)
+QUERY = 47 * NCEP      # room for the word being recognised (half of MAX_BLOCKS steps)
+TEMPERATURE = 20.0     # turns distances into probabilities for the language model
+FLASH_SURE = 3         # the flash word must beat the second word by this much (0-100)
 
 
 # ---------------------------------------------------------------- fast loops
@@ -94,17 +96,6 @@ def _fft(re, im, cos_t, sin_t):
                 a += half + half
         half <<= 1
         step >>= 1
-
-
-@micropython.viper
-def _distance(a_buf, b_buf, n: int) -> int:
-    a = ptr16(a_buf)
-    b = ptr16(b_buf)
-    total = 0
-    for i in range(n):
-        d = a[i] - b[i]
-        total += d * d
-    return total
 
 
 # ---------------------------------------------------------- word detection
@@ -278,165 +269,126 @@ class Features:
 
 
 # ------------------------------------------------------------------ the model
-@micropython.native
-def _dot(a, b, n):
-    total = 0.0
-    for k in range(n):
-        total += a[k] * b[k]
-    return total
+@micropython.viper
+def _halve(src, frames: int, dst, at: int) -> int:
+    # averages every 2 frames (12 values each): half the time steps, 4x less work later
+    s = ptr8(src)
+    d = ptr8(dst)
+    pairs = frames >> 1
+    for i in range(pairs):
+        a = i * 24
+        for k in range(12):
+            d[at + i * 12 + k] = (s[a + k] + s[a + 12 + k]) >> 1
+    return pairs
 
 
-def _vector(features, v=None):
-    """Turn a word of any length into SIZE numbers (scaled by 8)."""
-    frames = len(features) // NCEP
-    if v is None:
-        v = array('H', bytes(2 * SIZE))     # 2 bytes each, shifted up by 4096
-    for p in range(PARTS):
-        lo = p * frames // PARTS
-        hi = max(lo + 1, ((p + 1) * frames + PARTS - 1) // PARTS)
-        for q in range(NCEP):
-            total = 0
-            for f in range(lo, hi):
-                total += features[f * NCEP + q] - 128
-            v[p * NCEP + q] = total * 8 // (hi - lo) + 4096
-    for k in range(PARTS * NCEP, SIZE):
-        v[k] = frames * 16 + 4096
-    return v
+@micropython.viper
+def _dtw(data, a: int, na: int, b: int, nb: int, row) -> int:
+    # dynamic time warping: how different two words are, allowing one to be
+    # said faster or slower than the other. Distance per frame: sum of |differences|.
+    p = ptr8(data)
+    r = ptr32(row)
+    big = 0x3fffffff
+    r[0] = 0
+    for y in range(1, nb + 1):
+        r[y] = big
+    for x in range(na):
+        diag = r[0]
+        r[0] = big
+        pa = a + x * 12
+        for y in range(1, nb + 1):
+            pb = b + (y - 1) * 12
+            d = 0
+            for k in range(12):
+                t = p[pa + k] - p[pb + k]
+                if t < 0:
+                    t = 0 - t
+                d += t
+            up = r[y]
+            m = diag
+            if up < m:
+                m = up
+            if r[y - 1] < m:
+                m = r[y - 1]
+            diag = up
+            r[y] = d + m
+    return (r[nb] << 4) // (na + nb)
 
 
 class Recognizer:
-    """Kernel ridge classifier, trained on the Pico from your own recordings."""
+    """Compares a new word with every recording of yours (dynamic time warping).
+    The recordings are kept in memory at half time resolution."""
 
     def __init__(self, path='templates.bin'):
         self.path = path
-        self.cache = path + '.model'      # the trained model is saved here
-        self.templates = []      # list of (number, short vector); full recordings stay in the file
-        self.manual_limit = None
-        self.model = None
-        # all the space is reserved once, in small pieces, so memory cannot run out later
-        self.low = [None] * MAX_REC
-        for i in range(MAX_REC - 1, -1, -1):     # biggest first, so no gaps are wasted
-            self.low[i] = array('f', bytes(4 * (i + 1)))
-            gc.collect()                         # lets the next row reuse the spare space
-        self.store = [None] * MAX_REC
-        for i in range(MAX_REC):
-            self.store[i] = array('H', bytes(2 * SIZE))
-            gc.collect()
+        self.templates = []          # (word number, start in self.data, time steps)
+        self.data = bytearray(DATA_BYTES + QUERY)   # the end holds the word being recognised
+        self.used = 0
+        self.row = array('i', bytes(4 * (QUERY // NCEP + 1)))
+        self.typical = 0             # typical distance between two recordings
         self.reading = memoryview(bytearray(MAX_BLOCKS * NCEP))
         self.load()
 
-    @property
-    def limit(self):
-        return self.manual_limit or SURE
-
     def calibrate(self):
-        """Train the model again from all the recordings."""
-        self.model = None
-        gc.collect()
-        count = len(self.templates)
-        if not count:
+        """Measure the typical distance between two recordings (used to judge new sounds)."""
+        t = self.templates
+        if len(t) < 2:
+            self.typical = 0
             return
-        vectors = [v for _, v in self.templates]
-        check = array('i', [count, CLASSES])
-        for i, (number, v) in enumerate(self.templates):
-            check[1] = (check[1] * 31 + number * 65599 + sum(v)) & 0xffffff
-        if self._restore(check, vectors):
-            return
-        print('Training the model, this can take a minute...')
-        low = self.low                  # half of a symmetric table (Cholesky method)
-        # typical distance between two words, estimated from about 800 pairs
-        step = max(1, count * (count - 1) // 1600) | 1
-        every = array('f', bytes(4 * (count * (count - 1) // 2 // step)))
+        found = []
+        step = max(1, len(t) * (len(t) - 1) // 2 // 300) | 1
         pair = 0
-        for i in range(count):
+        for i in range(len(t)):
             for j in range(i):
-                if pair % step == 0 and pair // step < len(every):
-                    every[pair // step] = _distance(vectors[i], vectors[j], SIZE) / 64
+                if pair % step == 0:
+                    found.append(_dtw(self.data, t[i][1], t[i][2], t[j][1], t[j][2], self.row))
                 pair += 1
-        middle = sorted(every)[len(every) // 2] if len(every) else 1.0
-        gamma = WIDTH / max(middle, 1.0)
-        del every
-        gc.collect()
-        # solve (similarity + RIDGE) * weights = wanted answers
-        for i in range(count):
-            row = low[i]
-            for j in range(i + 1):
-                value = math.exp(-gamma * _distance(vectors[i], vectors[j], SIZE) / 64)
-                if i == j:
-                    row[i] = math.sqrt(value + RIDGE - _dot(row, row, i))
-                else:
-                    row[j] = (value - _dot(row, low[j], j)) / low[j][j]
-        gc.collect()
-        weights = [array('f', bytes(4 * CLASSES)) for _ in range(count)]
-        col = array('f', bytes(4 * count))
-        for c in range(CLASSES):
-            for i in range(count):
-                wanted = 1.0 if self.templates[i][0] == c else 0.0
-                col[i] = (wanted - _dot(low[i], col, i)) / low[i][i]
-            for i in range(count - 1, -1, -1):
-                total = col[i]
-                for k in range(i + 1, count):
-                    total -= low[k][i] * col[k]
-                col[i] = total / low[i][i]
-                weights[i][c] = col[i]
-            gc.collect()
-        self.model = (vectors, weights, gamma)
-        if self.cache:
-            with open(self.cache, 'wb') as f:
-                f.write(check)
-                f.write(array('f', [gamma]))
-                for w in weights:
-                    f.write(w)
+        found.sort()
+        self.typical = max(1, found[len(found) // 2])
         gc.collect()
 
-    def _restore(self, check, vectors):
-        """Load the saved model if it was trained on exactly these recordings."""
-        try:
-            with open(self.cache, 'rb') as f:
-                if f.read(8) != bytes(check):
-                    return False
-                gamma = array('f', f.read(4))[0]
-                weights = [array('f', f.read(4 * CLASSES)) for _ in vectors]
-        except (OSError, TypeError, ValueError):
-            return False
-        if len(weights[-1]) != CLASSES:
-            return False
-        self.model = (vectors, weights, gamma)
-        return True
-
-    def match(self, features):
-        """Return (number or None, best number, sureness, 0)."""
-        if self.model is None:
+    def options(self, features, best=3, allowed=None):
+        """The most likely words for one sound (only classes in allowed, if given).
+        Returns ([(class, log-probability), ...], closeness to the nearest recording, sureness 0-100)."""
+        if not self.typical:
             self.calibrate()
-        if self.model is None or features is None:
-            return None, None, 0, 0
-        vectors, weights, gamma = self.model
-        x = _vector(features)
-        scores = [0.0] * CLASSES
-        nearest = 0.0
-        for v, w in zip(vectors, weights):
-            k = math.exp(-gamma * _distance(x, v, SIZE) / 64)
-            nearest = max(nearest, k)
-            for c in range(CLASSES):
-                scores[c] += k * w[c]
-        known = set([n for n, _ in self.templates])
-        ranked = sorted(known, key=lambda c: -scores[c])
-        number = ranked[0]
-        second = scores[ranked[1]] if len(ranked) > 1 else 0.0
-        sure = max(0, min(100, int((scores[number] - second) * 100)))
-        needed = WORD_SURE if number == WORD else self.limit
-        accepted = sure >= needed and nearest >= NEAR
-        return (number if accepted else None), number, sure, 0
+        if not self.typical or features is None:
+            return [], 0.0, 0
+        q = DATA_BYTES
+        nq = _halve(features, min(len(features) // NCEP, 2 * (QUERY // NCEP)), self.data, q)
+        if nq < 2:
+            return [], 0.0, 0
+        nearest = {}
+        for c, at, n in self.templates:
+            if allowed is None or c in allowed:
+                d = _dtw(self.data, q, nq, at, n, self.row)
+                if d < nearest.get(c, 0x3fffffff):
+                    nearest[c] = d
+        if not nearest:
+            return [], 0.0, 0
+        order = sorted(nearest, key=lambda c: nearest[c])
+        d0 = nearest[order[0]]
+        z = [-TEMPERATURE * (nearest[c] - d0) / self.typical for c in order]
+        total = math.log(sum([math.exp(v) for v in z]))
+        ranked = [(c, v - total) for c, v in zip(order[:best], z)]
+        gap = (nearest[order[1]] - d0) if len(order) > 1 else self.typical
+        sure = max(0, min(100, gap * 100 // self.typical))
+        return ranked, self.typical / max(d0, 1), sure
 
     def _keep(self, number, features):
-        self.templates.append((number, _vector(features, self.store[len(self.templates)])))
-        self.model = None
+        frames = len(features) // NCEP
+        if len(self.templates) >= MAX_REC or self.used + (frames // 2) * NCEP > DATA_BYTES:
+            return False
+        n = _halve(features, frames, self.data, self.used)
+        self.templates.append((number, self.used, n))
+        self.used += n * NCEP
+        self.typical = 0
+        return True
 
     def add(self, number, features):
-        if len(self.templates) >= MAX_REC:
+        if not self._keep(number, features):
             print('  memory for recordings is full - not saved')
             return
-        self._keep(number, features)
         with open(self.path, 'ab') as f:
             f.write(bytes((number, len(features) // NCEP)))
             f.write(features)
@@ -460,20 +412,27 @@ class Recognizer:
 
     def _read(self):
         self.templates = []
-        self.model = None
+        self.used = 0
+        self.typical = 0
         try:
             with open(self.path, 'rb') as f:
-                while len(self.templates) < MAX_REC:
+                while True:
                     head = f.read(2)
                     if len(head) < 2:
                         break
                     data = self.reading[:head[1] * NCEP]
                     if f.readinto(data) < len(data):
                         break
-                    self._keep(head[0], data)
+                    if not self._keep(head[0], data):
+                        print('recordings memory full: some recordings were not loaded')
+                        break
         except OSError:
             pass
 
     def load(self):
+        try:
+            os.remove(self.path + '.model')       # left over from the older method
+        except OSError:
+            pass
         self._read()
         self.calibrate()
