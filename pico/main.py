@@ -1,13 +1,16 @@
 # Voice-controlled binary LED display - Raspberry Pi Pico 2 W (MicroPython)
 #
 #   microphone -> recognizer.py: each spoken word is compared with your recordings
-#                 (MFCC features + dynamic time warping) -> 3 likely words per sound
+#                 (MFCC features + dynamic time warping) -> 5 likely words per sound
 #              -> numlm.py: NumLM, a small transformer language model, chooses the word
 #                 sequence that forms a Turkish number and writes its digits
+#              -> decide.py: the digits must match the words (Turkish number grammar) and
+#                 NumLM must be sure enough; otherwise the display is left unchanged
 #              -> 4 LEDs (0-15) or 8 LEDs (0-255) show the number in binary
 #
-# Files on the Pico: main.py, recognizer.py, numlm.py, numlm.bin
+# Files on the Pico: main.py, recognizer.py, decide.py, numlm.py, numlm.bin
 import gc
+import math
 import select
 import sys
 import time
@@ -18,6 +21,7 @@ from machine import ADC, Pin
 
 import recognizer as rec
 import numlm
+import decide
 
 # ------------------------------------------------------------------ wiring
 # Two set-ups, chosen with the command "leds 4" or "leds 8" (saved on the Pico):
@@ -29,11 +33,9 @@ PINS_8 = (10, 11, 12, 13, 6, 7, 8, 9)
 SETTING_FILE = 'leds.txt'
 MIC_PIN = 26                  # KY-037 "AO" -> GP26 (physical pin 31)
 MIN_RECORD = 100              # quieter recordings (ADC steps) are not saved
+MIN_LISTEN = 100              # quieter sounds are ignored while listening (same limit)
 SAMPLES = 10                  # recordings of each word made by "train"
-MAX_WORDS = 4                 # "iki yüz elli beş" is the longest number (255)
 PHRASE_GAP = 1.5              # seconds of silence that end a number
-LM_WEIGHT = 1.0               # how much the language model counts against the microphone
-MIN_SCORE = -6.0              # average score per word below this: not understood
 SHOW_ENGLISH = False          # spoken numbers: also let the model write English (slower)
 
 leds = []
@@ -51,15 +53,18 @@ def use_leds(count):
     top = (1 << len(leds)) - 1
 
 
+def needed_words():
+    """Word classes the current set-up needs: 4 LEDs -> 11 words (0-15), 8 LEDs -> 20."""
+    return [rec.WORDS.index(w) for w in decide.words_for(top)]
+
+
 def allowed_words():
-    """4 LEDs: only the words for 0-15 (sıfır ... dokuz, on). 8 LEDs: all words."""
-    if top <= 15:
-        return set(range(11)) | {rec.FLASH}
-    return None
+    """Classes the microphone may hear: the needed words and the flash word."""
+    return set(needed_words()) | {rec.FLASH}
 
 
 def max_words():
-    return 2 if top <= 15 else MAX_WORDS          # "on beş" / "iki yüz elli beş"
+    return 2 if top <= 15 else decide.MAX_WORDS   # "on beş" / "iki yüz elli beş"
 
 
 def saved_led_count():
@@ -195,24 +200,21 @@ def capture(timeout_s=None, prompt=None, quick=False):
 
 # ------------------------------------------------------------- understanding
 def understand(slots, english=SHOW_ENGLISH):
-    """Language model: choose the words, write the digits (and the English)."""
+    """NumLM chooses the words and writes the digits; decide.py checks the result."""
     t = time.ticks_ms()
-    words, score, state = lm.choose([[(rec.WORDS[c], p) for c, p in options] for options in slots],
-                                    weight=LM_WEIGHT)
-    english, digits = lm.translate(words, state=state, english=english)
+    try:
+        n, r = decide.understand(lm, [[(rec.WORDS[c], p) for c, p in options] for options in slots],
+                                 top, english=english)
+    except (ValueError, MemoryError) as e:
+        print('  language model error: %s - display unchanged' % e)
+        return None
     ms = time.ticks_diff(time.ticks_ms(), t)
-    print('  language model (%d ms): %s  ->  %s%s' % (ms, ' '.join(words), digits or '?',
-                                                     ('  ->  ' + ' '.join(english)) if english else ''))
-    if score / len(words) < MIN_SCORE:
-        print('  not understood as a number (score %.1f) - display unchanged' % score)
-        return None
-    if not digits.isdigit():
-        print('  not a number - display unchanged')
-        return None
-    if int(digits) > top:
-        print('  %s is more than %d LEDs can show (0-%d) - display unchanged' % (digits, len(leds), top))
-        return None
-    return int(digits)
+    print('  language model (%d ms): %s  ->  %s%s  (sure %d%%)' % (
+        ms, ' '.join(r['words']) or '?', r['digits'] or '?',
+        ('  ->  ' + ' '.join(r['english'])) if r['english'] else '', int(100 * r['conf'])))
+    if n is None:
+        print('  %s - display unchanged' % r['reason'])
+    return n
 
 
 def listen():
@@ -220,17 +222,20 @@ def listen():
     slots = []
     f = capture()
     while f is not None:
-        options, nearest, sure = recognizer.options(f, allowed=allowed_words())
-        if not options or nearest < rec.NEAR:
-            print('  not a word I know - ignored')
-        elif not slots and options[0][0] == rec.FLASH and sure >= rec.FLASH_SURE:
-            return 'flash'
+        if segmenter.peak // 16 < MIN_LISTEN:
+            print('  too quiet - ignored')
         else:
-            options = [(c, p) for c, p in options if c != rec.FLASH]
-            if options:
-                slots.append(options)
-                print('  word %d: %s' % (len(slots), ', '.join(['%s %d%%' % (rec.WORDS[c], int(100 * 2.718 ** p))
-                                                                   for c, p in options])))
+            options, nearest, sure = recognizer.options(f, best=decide.OPTIONS, allowed=allowed_words())
+            if not options or nearest < rec.NEAR:
+                print('  not a word I know - ignored')
+            elif not slots and options[0][0] == rec.FLASH and sure >= rec.FLASH_SURE:
+                return 'flash'
+            else:
+                options = [(c, p) for c, p in options if c != rec.FLASH]
+                if options:
+                    slots.append(options)
+                    print('  word %d: %s' % (len(slots), ', '.join(
+                        ['%s %d%%' % (rec.WORDS[c], int(100 * math.exp(p))) for c, p in options[:3]])))
         if len(slots) >= max_words():
             break
         f = capture(timeout_s=PHRASE_GAP, quick=True)
@@ -250,7 +255,9 @@ def record(c):
         print('  too weak, not saved - say it again, closer to the microphone')
         time.sleep_ms(600)
         return False
-    recognizer.add(c, f)
+    if not recognizer.add(c, f):
+        print('  memory for recordings is full - NOT saved (delete some with: del <word>)')
+        return 'full'
     print('  saved')
     time.sleep_ms(400)
     return True
@@ -272,7 +279,11 @@ def train(classes, rounds):
             if count(c) > r:
                 continue
             for _ in range(6):
-                if record(c):
+                result = record(c)
+                if result == 'full':
+                    recognizer.calibrate()
+                    return
+                if result:
                     break
     recognizer.calibrate()
     missing = [label(c) for c in classes if count(c) < rounds]
@@ -333,7 +344,7 @@ Commands (type and press Enter):
   leds 4       use 4 LEDs (0-15)    leds 8 = use 8 LEDs (0-255)
   test         count up on the LEDs
   mic          check the microphone signal
-  train        record every word 10 times (sıfır ... dokuz, on ... doksan, yüz)
+  train        record each word this LED set-up needs 10 times (4 LEDs: 11 words, 8: 20)
   r yüz        add one more recording of a word (name or number 0-19)
   word         record your flash word 5 times
   list         show what has been recorded
@@ -350,7 +361,10 @@ def command(line):
     if name == 't' and rest:
         unknown = [w for w in rest if w not in lm.id or w not in rec.WORDS]
         if unknown:
-            print('unknown words:', unknown, '- use:', ' '.join(rec.WORDS))
+            print('unknown words:', unknown[:5], '- use:', ' '.join(rec.WORDS))
+            return
+        if len(rest) > decide.MAX_WORDS:
+            print('at most %d words (e.g. iki yüz elli beş)' % decide.MAX_WORDS)
             return
         n = understand([[(rec.WORDS.index(w), 0.0)] for w in rest], english=True)
         if n is not None:
@@ -372,7 +386,7 @@ def command(line):
     elif name == 'mic':
         mic_test()
     elif name == 'train':
-        train(range(len(rec.WORDS)), SAMPLES)
+        train(needed_words(), SAMPLES)
     elif name == 'r' and rest and word_class(rest[0]) is not None:
         record(word_class(rest[0]))
         recognizer.calibrate()
@@ -396,22 +410,27 @@ def main():
     walk_leds()                                   # start-up check: one LED at a time
     print(HELP)
     print('Using %d LEDs: numbers 0-%d. Change with: leds 4 / leds 8' % (len(leds), top))
-    missing = [w for c, w in enumerate(rec.WORDS) if not count(c)]
+    missing = [rec.WORDS[c] for c in needed_words() if not count(c)]
     if missing:
         print('Not recorded yet:', ' '.join(missing), '- type: train')
     while True:
-        result = listen()
-        if result is None:
-            if pending:
-                line, pending = pending, None
-                print('> ' + line)
-                command(line)
-        elif result == 'flash':
-            print('  FLASH WORD  ->  all LEDs flash for 5 seconds')
-            flash()
-        else:
-            show(result)
-            print('  NUMBER %d  ->  %s' % (result, binary(result)))
+        try:
+            result = listen()
+            if result is None:
+                if pending:
+                    line, pending = pending, None
+                    print('> ' + line)
+                    command(line)
+            elif result == 'flash':
+                print('  FLASH WORD  ->  all LEDs flash for 5 seconds')
+                flash()
+            else:
+                show(result)
+                print('  NUMBER %d  ->  %s' % (result, binary(result)))
+        except Exception as e:          # keep running: report the problem and listen again
+            pending = None
+            print('error: %r - continuing' % e)
+            gc.collect()
 
 
 main()
