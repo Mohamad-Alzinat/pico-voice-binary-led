@@ -190,11 +190,16 @@ class NumLM:
         total = math.log(sum([math.exp(v - top) for v in logits])) + top
         return [v - total for v in logits]
 
-    def choose(self, slots, weight=1.0, beam=4):
+    def hypotheses(self, slots, weight=1.0, beam=4, valid=None):
         """slots: for each heard word, a list of (word, acoustic log-prob).
         Beam search with the language model. Each beam keeps the model's memory
         (keys and values), so every new word costs one step only.
-        Returns (words, score, state, log-probs after the last word)."""
+        valid: optional set of allowed word sequences (joined by spaces); only those
+        are extended, so no beam is spent on impossible sequences.
+        Returns the kept hypotheses, best first: [(words, score, state), ...] (may be empty).
+        The score adds how likely the model finds the number complete after the last word."""
+        if len(slots) + 4 > self.seq:          # <s> T words = digits must fit in the context
+            raise ValueError('too many words for the model')
         self.reset()
         self.step(self.id['<s>'])
         lp = self._log_softmax(self.step(self.id['T']))
@@ -203,7 +208,8 @@ class NumLM:
             grown = []
             for k, (words, score, state, lp) in enumerate(beams):
                 for w, acoustic in options:
-                    grown.append((score + acoustic + weight * lp[self.id[w]], k, w))
+                    if valid is None or ' '.join(words + [w]) in valid:
+                        grown.append((score + acoustic + weight * lp[self.id[w]], k, w))
             grown.sort(key=lambda g: -g[0])
             new = []
             for score, k, w in grown[:beam]:
@@ -213,8 +219,13 @@ class NumLM:
                 new.append((words + [w], score, self._save(), lp))
             beams = new
         end = self.id['=']                                        # is the number complete?
-        best = max(beams, key=lambda b: b[1] + weight * b[3][end])
-        return best[0], best[1] + weight * best[3][end], best[2]
+        done = [(b[0], b[1] + weight * b[3][end], b[2]) for b in beams]
+        done.sort(key=lambda h: -h[1])
+        return done
+
+    def choose(self, slots, weight=1.0, beam=4):
+        """The best hypothesis only: (words, score, state)."""
+        return self.hypotheses(slots, weight, beam)[0]      # unconstrained: never empty
 
     def _next(self, logits):
         best = 0
@@ -228,6 +239,8 @@ class NumLM:
         The model writes the digits first; the English only if english=True.
         state: the memory left by choose() for these words, so they are not read again."""
         if state is None:
+            if len(words) + 4 > self.seq:
+                return [], ''
             self.reset()
             for w in ['<s>', 'T'] + list(words):
                 self.step(self.id[w])
@@ -237,11 +250,11 @@ class NumLM:
         digits, out = '', []
         while self.pos < self.seq:
             word = self.vocab[self._next(logits)]
-            if word in '0123456789' and len(digits) < 4 and not out:
+            if word.isdigit() and len(digits) < 4 and not out:
                 digits += word
             elif word == 'E' and english and not out:
                 out.append(word)
-            elif out and word not in ('</s>', 'E', '=') and word not in '0123456789':
+            elif out and word not in ('</s>', 'E', '=') and not word.isdigit():
                 out.append(word)
             else:
                 break
