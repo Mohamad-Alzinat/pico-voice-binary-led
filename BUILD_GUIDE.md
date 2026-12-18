@@ -7,7 +7,7 @@ Raspberry Pi Pico 2 W, 4 or 8 LEDs, KY-037 (HW-484) microphone, MicroPython. Say
 ## 1. How it works
 
 ```
-microphone -> word matching  -> 3 likely words -> NumLM language model -> digits -> LEDs
+microphone -> word matching  -> 5 likely words -> NumLM language model -> digits -> check -> LEDs
               (recognizer.py)   "otuz 70%,        (numlm.py, numlm.bin)    "35"     100011
                                  on 20% ..."
 ```
@@ -98,12 +98,13 @@ Then one jumper from **J18 (GND, pin 18) to the right blue (-) rail below the br
 
 ## 4. Install
 
-Copy these four files to the Pico (Thonny: open the file, **File → Save as → Raspberry Pi Pico**; or `mpremote cp`):
+Copy these five files to the Pico (Thonny: open the file, **File → Save as → Raspberry Pi Pico**; or `mpremote cp`):
 
 | File | What it is |
 |---|---|
 | `pico/main.py` | the program |
 | `pico/recognizer.py` | speech model |
+| `pico/decide.py` | decision: grammar check and confidence |
 | `pico/numlm.py` | language model code |
 | `pico/numlm.bin` | language model weights (33 KB) |
 
@@ -112,7 +113,7 @@ Copy these four files to the Pico (Thonny: open the file, **File → Save as →
 With `mpremote` (`pip install mpremote`), from the project folder:
 
 ```
-mpremote cp pico/main.py :main.py + cp pico/recognizer.py :recognizer.py + cp pico/numlm.py :numlm.py + cp pico/numlm.bin :numlm.bin
+mpremote cp pico/main.py :main.py + cp pico/recognizer.py :recognizer.py + cp pico/decide.py :decide.py + cp pico/numlm.py :numlm.py + cp pico/numlm.bin :numlm.bin
 mpremote repl
 ```
 
@@ -130,7 +131,7 @@ Type the commands in the serial shell and press Enter.
 | 3 | `d 9` (4 LEDs) or `d 200` (8 LEDs) | 1001 or 11001000 |
 | 4 | `t on beş` or `t iki yüz elli beş` | the language model alone, no microphone: all LEDs on |
 | 5 | `mic` | speaking makes the swing clearly bigger |
-| 6 | `train` | record every word 10 times (only words not yet recorded) |
+| 6 | `train` | record each needed word 10 times (4 LEDs: 11 words, 8 LEDs: 20; only words not yet recorded) |
 | 7 | speak "iki ... yüz ... elli ... beş" | 11111111 |
 
 ## 6. Commands
@@ -157,16 +158,17 @@ Type the commands in the serial shell and press Enter.
 | A number ends too early | the pause between two words was longer than 1.5 s |
 | Often the wrong word | add recordings of that word with `r`; record and speak at the same distance from the microphone |
 | A typed command does nothing | wait for the `> command` echo; it is read within a fraction of a second |
-| `memory for recordings is full` | 300 recordings at most: delete some with `del` |
+| `memory for recordings is full - NOT saved` | 300 recordings at most: delete some with `del` |
+| `not sure enough` / `not a valid Turkish number` | the display is kept on purpose; say the number again, clearly |
 
 ## 8. Accuracy and the microphone
 
-Measured on the PC with one speaker's 204 real recordings: each recording is left out and matched against all the others, then numbers are built from those results (`llm/test_pipeline.py`).
+Measured on the PC with one speaker's 204 real recordings: each recording is left out and matched against all the others, then numbers are built from those results (`llm/evaluate.py`, full table in `results/evaluation.md`). Out of 300 numbers, correct / wrong / not shown:
 
-| Set-up | Single words right | Whole numbers, word matching alone | Whole numbers, with NumLM |
-|---|---|---|---|
-| 4 LEDs (0-15) | 87 / 110 (79%) | 81% | 82% |
-| 8 LEDs (0-255) | 151 / 199 (76%) | 57% | 63% |
+| Set-up | Word matching alone | With NumLM (as on the Pico) |
+|---|---|---|
+| 4 LEDs (0-15) | 239 / 53 / 8 | 238 / 32 / 30 |
+| 8 LEDs (0-255) | 172 / 52 / 76 | 166 / 31 / 103 |
 
 Live use is usually a little worse than this. The weak point is the microphone: the KY-037 is made to detect claps and its `AO` signal is not amplified, so quiet words are often lost. The language model corrects some mistakes, because it knows which word sequences form a number, but it cannot recover sound the microphone did not capture.
 

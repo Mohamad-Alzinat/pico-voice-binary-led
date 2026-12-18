@@ -1,3 +1,4 @@
-torch>=2.0
-numpy>=1.24
-mpremote>=1.22
+# PC tools for training and tests (versions used for the published results)
+torch>=2.0        # tested with 2.16.0 (CPU), training only
+numpy>=1.24       # tested with 2.5.5
+mpremote>=1.22    # tested with 1.29.0, copying files to the Pico
