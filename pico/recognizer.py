@@ -315,6 +315,21 @@ def _dtw(data, a: int, na: int, b: int, nb: int, row) -> int:
     return (r[nb] << 4) // (na + nb)
 
 
+def rank(nearest, typical, best=3):
+    """nearest: {word class: DTW distance to its closest recording}.
+    Turns distances into log-probabilities (softmax of -TEMPERATURE * distance / typical).
+    Returns ([(class, log-probability), ...] best first, sureness 0-100).
+    Shared by the Pico and the PC evaluation (llm/evaluate.py)."""
+    order = sorted(nearest, key=lambda c: nearest[c])
+    d0 = nearest[order[0]]
+    z = [-TEMPERATURE * (nearest[c] - d0) / typical for c in order]
+    total = math.log(sum([math.exp(v) for v in z]))
+    ranked = [(c, v - total) for c, v in zip(order[:best], z)]
+    gap = (nearest[order[1]] - d0) if len(order) > 1 else typical
+    sure = max(0, min(100, gap * 100 // typical))
+    return ranked, sure
+
+
 class Recognizer:
     """Compares a new word with every recording of yours (dynamic time warping).
     The recordings are kept in memory at half time resolution."""
@@ -366,14 +381,8 @@ class Recognizer:
                     nearest[c] = d
         if not nearest:
             return [], 0.0, 0
-        order = sorted(nearest, key=lambda c: nearest[c])
-        d0 = nearest[order[0]]
-        z = [-TEMPERATURE * (nearest[c] - d0) / self.typical for c in order]
-        total = math.log(sum([math.exp(v) for v in z]))
-        ranked = [(c, v - total) for c, v in zip(order[:best], z)]
-        gap = (nearest[order[1]] - d0) if len(order) > 1 else self.typical
-        sure = max(0, min(100, gap * 100 // self.typical))
-        return ranked, self.typical / max(d0, 1), sure
+        ranked, sure = rank(nearest, self.typical, best)
+        return ranked, self.typical / max(min(nearest.values()), 1), sure
 
     def _keep(self, number, features):
         frames = len(features) // NCEP
@@ -386,12 +395,13 @@ class Recognizer:
         return True
 
     def add(self, number, features):
+        """Keep a new recording (in memory and in the file). Returns False if memory is full."""
         if not self._keep(number, features):
-            print('  memory for recordings is full - not saved')
-            return
+            return False
         with open(self.path, 'ab') as f:
             f.write(bytes((number, len(features) // NCEP)))
             f.write(features)
+        return True
 
     def remove(self, number=None):
         """Delete the recordings of one number, or all of them."""
