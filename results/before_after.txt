@@ -1,0 +1,6 @@
+iki yüz yüz beş    before: shows 205                          after: rejected (not a valid Turkish number (0-255))
+on iki üç          before: shows 12                           after: rejected (not a valid Turkish number (0-255))
+yüz yüz            before: rejected                           after: rejected (not a valid Turkish number (0-255))
+on on              before: rejected                           after: rejected (not a valid Turkish number (0-255))
+bir x 30           before: crash: IndexError('array index out of range') after: rejected (more than 4 words)
+iki yüz elli beş   before: shows 255                          after: shows 255
